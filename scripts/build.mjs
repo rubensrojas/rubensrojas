@@ -1,11 +1,16 @@
-// Generates the README's SVG assets in the style of rubensrojas.com.
+// Generates the README's SVG assets in the style of rubensrojas.com ("Storybook harbor").
 //
 //   node scripts/build.mjs
 //
 // GitHub strips <style>/<script>/class/id from README HTML, but an SVG loaded through <img>
-// keeps its own CSS (animations included) and can carry fonts as base64. Fonts are subset to
-// the glyphs each SVG uses when `pyftsubset` (pip install fonttools brotli) is on PATH or in
-// $PYFTSUBSET; otherwise the full latin files are embedded.
+// keeps its own CSS (animations included) and can carry fonts and pictures as base64.
+//
+// Needs Python with fonttools and brotli (pip install fonttools brotli; $PYTHON picks the
+// interpreter): the text is measured with it, since pills and cards are as wide as their
+// labels, and each SVG's fonts are cut down to the glyphs it uses.
+//
+// scripts/art holds the portfolio's pixel art at its own size (its src/assets/art) and
+// scripts/fonts its three typefaces. DISSOLVE below is its dissolve picture, square by square.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,54 +20,99 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = join(root, 'assets');
 mkdirSync(out, { recursive: true });
+const python = process.env.PYTHON || 'python3';
 
+// The portfolio's colours, and GitHub's own text and rule colours for what sits on its page.
 const C = {
-  bg: '#0D0D0D',
-  card: '#151515',
-  line: '#232323',
-  line2: '#262626',
-  lineMuted: '#3A3A3A',
-  text: '#F5F5F5',
-  text2: '#B8B8B8',
-  text3: '#8F8F8F',
-  accent: '#FF4B24',
-  lightText: '#1F2328',
+  paper: '#f5f5f2',
+  ink: '#0b1238',
+  secondary: '#5b6480',
+  sky: '#4392ea',
+  chat: '#2c2c2c',
+  mist: '#fbfbf8',
+  seaLight: '#63cbc9',
+  cream: '#fff5de',
+  onLight: { text: '#0b1238', rule: '#d0d7de' },
+  onDark: { text: '#f0f6fc', rule: '#30363d' },
 };
 
 // ---------- fonts ----------
 const FONTS = {
-  sans: join(root, 'scripts/fonts/inter-latin-wght-normal.woff2'),
-  mono: join(root, 'scripts/fonts/space-mono-latin-400-normal.woff2'),
+  d: { file: 'funnel-display-latin-wght-normal.woff2', range: '300 800', stack: "D,'Funnel Display',system-ui,sans-serif", weights: [400, 600] },
+  b: { file: 'onest-latin-wght-normal.woff2', range: '100 900', stack: "B,Onest,system-ui,-apple-system,'Segoe UI',sans-serif", weights: [450, 500, 600] },
+  m: { file: 'martian-mono-latin-wght-normal.woff2', range: '100 800', stack: "M,'Martian Mono',ui-monospace,Menlo,monospace", weights: [400] },
 };
-const pyft = process.env.PYFTSUBSET || 'pyftsubset';
-function fontData(file, text) {
-  try {
-    const dir = mkdtempSync(join(tmpdir(), 'ft-'));
-    const dest = join(dir, 'sub.woff2');
-    execFileSync(pyft, [file, `--text=${[...new Set(text + ' ')].join('')}`, '--flavor=woff2', `--output-file=${dest}`, '--layout-features=*'], { stdio: 'ignore' });
-    const b = readFileSync(dest).toString('base64');
-    rmSync(dir, { recursive: true });
-    return b;
-  } catch {
-    return readFileSync(file).toString('base64');
-  }
-}
-const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const textOf = svg => svg.replace(/<style[\s\S]*?<\/style>/g, '').replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+const fontFile = f => join(root, 'scripts/fonts', FONTS[f].file);
 
-/** Wraps body in an <svg>, embedding only the fonts/glyphs the body uses. */
+// Advance widths of every glyph at each weight used, keyed "<font><weight>".
+const METRICS = JSON.parse(
+  execFileSync(
+    python,
+    [
+      '-c',
+      `import sys, json
+from fontTools.ttLib import TTFont
+from fontTools.varLib.instancer import instantiateVariableFont
+out = {}
+for r in json.load(sys.stdin):
+    for w in r['wght']:
+        f = TTFont(r['file'])
+        instantiateVariableFont(f, {'wght': w}, inplace=True)
+        hmtx = f['hmtx']
+        out[r['key'] + str(w)] = {'upm': f['head'].unitsPerEm, 'adv': {chr(c): hmtx[g][0] for c, g in f.getBestCmap().items()}}
+json.dump(out, sys.stdout)`,
+    ],
+    {
+      input: JSON.stringify(Object.entries(FONTS).map(([key, f]) => ({ key, file: fontFile(key), wght: f.weights }))),
+      maxBuffer: 1 << 26,
+    }
+  )
+);
+/** Width of a line of text. `track` is its letter-spacing in em. */
+function tw(f, weight, size, str, track = 0) {
+  const m = METRICS[f + weight];
+  let w = 0;
+  for (const ch of str) {
+    if (!(ch in m.adv)) throw new Error(`${FONTS[f].file} has no "${ch}"`);
+    w += m.adv[ch];
+  }
+  return (w / m.upm) * size + track * size * [...str].length;
+}
+function subset(f, chars) {
+  const dir = mkdtempSync(join(tmpdir(), 'ft-'));
+  const dest = join(dir, 'sub.woff2');
+  execFileSync(python, ['-m', 'fontTools.subset', fontFile(f), `--text=${[...chars].join('')} `, '--flavor=woff2', `--output-file=${dest}`, '--layout-features=*'], { stdio: 'ignore' });
+  const data = readFileSync(dest).toString('base64');
+  rmSync(dir, { recursive: true });
+  return data;
+}
+
+// ---------- svg helpers ----------
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const n = v => +v.toFixed(2);
+const art = name => `data:image/png;base64,${readFileSync(join(root, 'scripts/art', name)).toString('base64')}`;
+
+/** The glyphs the SVG being built uses, per font; svg() embeds just those. */
+let used = { d: new Set(), b: new Set(), m: new Set() };
+
+/** A line of text. `str` is a string, or [text, fill] parts for a line in two colours. */
+function t(f, x, y, size, str, { w = 400, fill = C.ink, track = 0, anchor, op } = {}) {
+  const parts = typeof str === 'string' ? [[str]] : str;
+  for (const [s] of parts) for (const ch of s) used[f].add(ch);
+  const inner = parts.length === 1 ? esc(parts[0][0]) : parts.map(([s, c]) => `<tspan fill="${c}">${esc(s)}</tspan>`).join('');
+  return `<text class="${f}" x="${n(x)}" y="${n(y)}" font-size="${size}" font-weight="${w}"${track ? ` letter-spacing="${track}em"` : ''}${parts.length === 1 ? ` fill="${fill}"` : ''}${op ? ` fill-opacity="${op}"` : ''}${anchor ? ` text-anchor="${anchor}"` : ''}>${inner}</text>`;
+}
+
 function svg({ w, h, body, css = '', title }) {
-  const text = textOf(body);
-  const faces = [
-    `@font-face{font-family:S;font-weight:100 900;src:url(data:font/woff2;base64,${fontData(FONTS.sans, text)}) format('woff2')}`,
-    `@font-face{font-family:M;src:url(data:font/woff2;base64,${fontData(FONTS.mono, text)}) format('woff2')}`,
-  ];
+  const faces = Object.entries(used)
+    .filter(([, chars]) => chars.size)
+    .map(([f, chars]) => `@font-face{font-family:${f.toUpperCase()};font-weight:${FONTS[f].range};src:url(data:font/woff2;base64,${subset(f, chars)}) format('woff2')}\n.${f}{font-family:${FONTS[f].stack}}`);
+  used = { d: new Set(), b: new Set(), m: new Set() };
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(title)}">
 <title>${esc(title)}</title>
 <style>
 ${faces.join('\n')}
-.s{font-family:S,Inter,system-ui,-apple-system,'Segoe UI',sans-serif}
-.m{font-family:M,'Space Mono',ui-monospace,Menlo,monospace;text-transform:uppercase}
+.px{image-rendering:pixelated}
 ${css}
 </style>
 ${body}
@@ -74,218 +124,292 @@ const write = (name, content) => {
   console.log(`${name}  ${(Buffer.byteLength(content) / 1024).toFixed(1)} KB`);
 };
 
-// ---------- agent flow (same story as the portfolio hero, as a CSS-only 8s loop) ----------
-function agentFlow(ox, oy) {
-  const D = (cy) => `190,${cy - 50} 290,${cy} 190,${cy + 50} 90,${cy}`;
-  const robot = (x, y, cls = '') =>
-    `<g${cls ? ` class="${cls}"` : ''}><path d="M${x + 10} ${y}V${y - 4}" stroke="currentColor" stroke-width="1.3"/><circle cx="${x + 10}" cy="${y - 5.5}" r="1.5" fill="currentColor"/><rect x="${x}" y="${y}" width="20" height="16" rx="5" fill="${C.card}" stroke="currentColor" stroke-width="1.3"/><circle cx="${x + 6}" cy="${y + 8}" r="1.6" fill="currentColor"/><circle cx="${x + 14}" cy="${y + 8}" r="1.6" fill="currentColor"/></g>`;
-  const agentAt = { in1: [35, 32], in2: [95, 32], lead: [65, 80], tTop: [330, 197], tLeft: [308, 254], tRight: [352, 254], rev: [105, 292] };
+/** A rounded card: everything inside is clipped to it, with a hairline round it. */
+const card = (id, w, h, rx, inner) =>
+  `<clipPath id="${id}"><rect width="${w}" height="${h}" rx="${rx}"/></clipPath>
+<g clip-path="url(#${id})">${inner}</g>
+<rect x=".5" y=".5" width="${w - 1}" height="${h - 1}" rx="${rx - 0.5}" fill="none" stroke="${C.ink}" stroke-opacity=".1"/>`;
 
-  // pulses: [id, from, to, start%, end%, opts]
-  const pulses = [
-    ['a', [50, 50], [70, 78], 2, 11],
-    ['b', [100, 50], [80, 78], 7, 16],
-    ['bx', [80, 78], [105, 40], 17, 26, { swallow: 1 }], // rejected idea returns to its sender
-    ['c', [86, 92], [184, 118], 13, 27],
-    ['d', [190, 128], [190, 234], 29, 41],
-    ['e', [190, 246], [190, 300], 43, 49, { keep: 'out' }],
-    ['f', [190, 300], [115, 300], 49, 57, { keep: 'in', swallow: 1 }], // swallowed by the reviewer
-    ['g', [115, 300], [190, 300], 70, 78, { emerge: 1, keep: 'out' }], // handed back after the check
-    ['h', [190, 300], [190, 354], 78, 85, { keep: 'in' }],
-    ['a2', [50, 50], [70, 78], 52, 61],
-    ['b2', [100, 50], [80, 78], 58, 67],
-    ['t1', [336, 214], [322, 252], 4, 13, { small: 1 }],
-    ['t2', [330, 262], [350, 262], 15, 22, { small: 1 }],
-    ['t3', [358, 252], [344, 214], 24, 33, { small: 1 }],
-    ['t4', [322, 252], [336, 214], 44, 53, { small: 1 }],
-    ['t5', [350, 262], [330, 262], 55, 62, { small: 1 }],
-    ['t6', [344, 214], [358, 252], 64, 73, { small: 1 }],
-    ['fd', [332, 243], [197, 240], 74, 88, { small: 1 }],
-  ];
-  // flashes: [selector, at%, fade%] — orange overlays light up when something lands
-  const flashes = [
-    ['.fl-lead', 11, 10],
-    ['.fl-lead2', 61, 10],
-    ['.fl-in2', 26, 10],
-    ['.fl-p1', 27, 22],
-    ['.fl-p2', 41, 20],
-    ['.fl-p2b', 88, 10],
-    ['.fl-rev', 57, 28],
-    ['.fl-p3', 85, 14],
-  ];
+// The portfolio's icons (24px grid) and its arrow (16px grid).
+const ICON = {
+  out: 'M7 7h10v10M7 17 17 7',
+  mail: 'M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 17V7A1.5 1.5 0 0 1 4 5.5zM3 7l9 6.5L21 7',
+  linkedin:
+    'M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433c-1.144 0-2.063-.926-2.063-2.065 0-1.138.92-2.063 2.063-2.063 1.14 0 2.064.925 2.064 2.063 0 1.139-.925 2.065-2.064 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z',
+};
+const icon = (name, x, y, size, color) =>
+  name === 'linkedin'
+    ? `<path transform="translate(${n(x)} ${n(y)}) scale(${n(size / 24)})" d="${ICON[name]}" fill="${color}"/>`
+    : `<path transform="translate(${n(x)} ${n(y)}) scale(${n(size / 24)})" d="${ICON[name]}" fill="none" stroke="${color}" stroke-width="${name === 'out' ? 2.25 : 1.9}" stroke-linecap="round" stroke-linejoin="round"/>`;
+const arrow = (x, y, size, color, stroke) =>
+  `<path transform="translate(${n(x)} ${n(y)}) scale(${n(size / 16)})" d="M3 8h10M9 4l4 4-4 4" fill="none" stroke="${color}" stroke-width="${stroke}" stroke-linecap="round" stroke-linejoin="round"/>`;
 
-  let css = '';
-  let body = '';
-  for (const [id, [x0, y0], [x1, y1], s, e, o = {}] of pulses) {
-    const len = Math.hypot(x1 - x0, y1 - y0) || 1;
-    const tl = o.small ? 8 : 11;
-    const r = o.small ? [3.8, 2.1] : [4.6, 2.6];
-    body += `<g class="p p-${id}"><line x2="${((-(x1 - x0) / len) * tl).toFixed(1)}" y2="${((-(y1 - y0) / len) * tl).toFixed(1)}" stroke="${C.accent}" stroke-opacity=".45" stroke-width="2" stroke-linecap="round"/><circle r="${r[0]}" fill="${C.accent}" fill-opacity=".18"/><circle r="${r[1]}" fill="${C.accent}"/></g>`;
-    const T = (x, y, sc = 1) => `translate(${x}px,${y}px) scale(${sc})`;
-    const inOp = o.keep === 'in' || o.emerge ? 1 : 0;
-    const outOp = o.keep === 'out' ? 1 : 0;
-    const k = [
-      `0%,${s}%{transform:${T(x0, y0, o.emerge ? 0.2 : 1)};opacity:0}`,
-      `${s + 0.01}%{opacity:${inOp}}`,
-      `${s + (e - s) * 0.15}%{opacity:1}`,
-      o.swallow ? `${s + (e - s) * 0.8}%{transform:${T(x0 + (x1 - x0) * 0.8, y0 + (y1 - y0) * 0.8)};opacity:1}` : `${e - (e - s) * 0.12}%{opacity:1}`,
-      `${e}%{transform:${T(x1, y1, o.swallow ? 0.15 : 1)};opacity:${outOp}}`,
-      `${e + 0.01}%,100%{transform:${T(x1, y1)};opacity:0}`,
-    ];
-    css += `.p-${id}{animation-name:k-${id}}@keyframes k-${id}{${k.join('')}}\n`;
-  }
-  flashes.forEach(([sel, at, fade], i) => {
-    css += `${sel}{animation-name:f${i}}@keyframes f${i}{0%,${at}%{opacity:0}${at + 1}%{opacity:1}${Math.min(99.9, at + fade)}%,100%{opacity:0}}\n`;
+// ---------- pixel art ----------
+// The portfolio's dissolve picture: 80 squares across, thinning out upwards from the paper.
+const DISSOLVE = [
+  '...................#..#...............................................#.........',
+  '#............#.............................#...........#..#................#....',
+  '.....#......#...#......##.#...........#..........#..............#.#.#...##....#.',
+  '...#...#.#.#.#..................#...........#..#.#......#....#...####....#..#...',
+  '#....##.#...#...............#.##.......##...#........##.....##.......#..##..#..#',
+  '..#...#...##....#..#.....##.#.#....#.#...#...#.#.#.##..#####...#.#....###..#....',
+  '.#..#....#..####.#.#..#.#...##.#.###.##.#.#.#.###.####..#..##.###.##...###...#.#',
+  '#.##########.######.###.###.####.##.##..####.##..#.#######.#####.#..###....##.##',
+  '#####.###.#########.##.#####...##.##.#.########################.########.#######',
+  '################################################################################',
+  '################################################################################',
+];
+/** Path data for the dissolve's rows from `first` down, `square` px a square, its last row ending at `bottom`. */
+function dissolve(first, square, bottom) {
+  const rows = DISSOLVE.slice(first);
+  let d = '';
+  rows.forEach((row, i) => {
+    const y = bottom - (rows.length - i) * square;
+    for (const run of row.matchAll(/#+/g)) d += `M${run.index * square} ${y}h${run[0].length * square}v${square}h${-run[0].length * square}z`;
   });
-  css += `.p,.fl{opacity:0;animation-duration:8s;animation-iteration-count:infinite;animation-timing-function:cubic-bezier(.45,0,.55,1)}
-.fl{animation-timing-function:cubic-bezier(.2,.8,.2,1)}
-.gear{animation:spin 3.2s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
-.caret{animation:blink 1s steps(1,end) infinite}@keyframes blink{50%{opacity:0}}
-.row{opacity:0;animation:row 1.8s ease-in-out infinite}.row2{animation-delay:.6s}@keyframes row{30%,50%{opacity:.9}}
-.lens{animation:lens 2.4s ease-in-out infinite}@keyframes lens{25%{transform:translate(-1.5px,1px)}50%{transform:translate(0,2px)}75%{transform:translate(1.5px,1px)}}
-@media (prefers-reduced-motion:reduce){.p,.fl,.gear,.caret,.row,.lens{animation:none}}
-`;
-
-  const flPlane = (cls, cy) =>
-    `<g class="fl ${cls}"><polygon points="${D(cy)}" fill="${C.accent}" fill-opacity=".14" stroke="${C.accent}" stroke-width="1.5"/><text class="m" x="24" y="${cy + 4}" font-size="11" letter-spacing=".08em" fill="${C.accent}">${String((cy - 0) / 120).padStart(2, '0')}</text></g>`;
-
-  const g = `<g transform="translate(${ox} ${oy})">
-${[120, 240, 360].map(cy => `<polygon points="${D(cy)}" fill="${C.card}" stroke="${C.lineMuted}"/>`).join('')}
-<path d="M190 126V234M190 246V354M50 50L70 78M100 50L80 78M86 92L184 118M336 214L322 252M330 262H350M358 252L344 214M332 243L197 240.2" fill="none" stroke="#4A4A4A" stroke-dasharray="2 4"/>
-<path d="M126 300H186" stroke="#4A4A4A"/>
-${flPlane('fl-p1', 120)}${flPlane('fl-p2', 240)}${flPlane('fl-p2b', 240)}${flPlane('fl-p3', 360)}
-<polygon points="190,114 196,120 190,126 184,120" fill="${C.text3}"/>
-<circle cx="190" cy="240" r="6" fill="${C.card}" stroke="${C.text3}" stroke-width="1.5"/><circle cx="190" cy="240" r="2" fill="${C.text3}"/>
-<circle cx="340" cy="243" r="3" fill="${C.card}" stroke="${C.text3}" stroke-width="1.2"/>
-<circle cx="190" cy="300" r="3.5" fill="${C.card}" stroke="${C.text3}" stroke-width="1.2"/>
-<circle cx="190" cy="360" r="10" fill="none" stroke="#4A4A4A"/><circle cx="190" cy="360" r="4.5" fill="${C.text3}"/>
-<g color="${C.text3}">${Object.values(agentAt).map(([x, y]) => robot(x, y)).join('')}</g>
-<g color="${C.accent}">${robot(...agentAt.lead, 'fl fl-lead')}${robot(...agentAt.lead, 'fl fl-lead2')}${robot(...agentAt.in2, 'fl fl-in2')}<g class="fl fl-rev">${robot(...agentAt.rev)}<path d="M126 300H186" stroke="${C.accent}"/><circle cx="128" cy="290" r="5.5" fill="${C.accent}"/></g></g>
-<circle cx="128" cy="290" r="5.5" fill="${C.text3}" class="badge"/>
-<g class="fl fl-rev"><circle cx="128" cy="290" r="5.5" fill="${C.accent}"/></g>
-<path d="M125.3 290.2L127.2 292.1L130.8 288" fill="none" stroke="${C.card}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-<g transform="translate(99 84)"><g class="gear"><circle r="3.2" fill="none" stroke="${C.text3}" stroke-width="1.3"/><circle r="1.1" fill="${C.text3}"/><path d="M0 -5.6V-3.9M0 3.9V5.6M-5.6 0H-3.9M3.9 0H5.6M-4 -4L-2.8 -2.8M2.8 2.8L4 4M-4 4L-2.8 2.8M2.8 -2.8L4 -4" stroke="${C.text3}" stroke-width="1.6" stroke-linecap="round"/></g></g>
-<g transform="translate(362 205)"><g class="lens"><circle r="3.4" fill="none" stroke="${C.text3}" stroke-width="1.3"/><path d="M2.5 2.5L5.2 5.2" stroke="${C.text3}" stroke-width="1.5" stroke-linecap="round"/></g></g>
-<g transform="translate(316 283)"><path d="M-5 -3L-8 0L-5 3M5 -3L8 0L5 3M1.4 -4L-1.4 4" fill="none" stroke="${C.text3}" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><rect class="caret" x="10.5" y="-3.5" width="1.4" height="7" fill="${C.accent}"/></g>
-<g transform="translate(362 284)"><ellipse cy="-4" rx="6" ry="2" fill="none" stroke="${C.text3}" stroke-width="1.2"/><path d="M-6 -4V4.5A6 2 0 0 0 6 4.5V-4" fill="none" stroke="${C.text3}" stroke-width="1.2"/><path class="row" d="M-6 -0.5A6 2 0 0 0 6 -0.5" fill="none" stroke="${C.accent}" stroke-width="1.2"/><path class="row row2" d="M-6 2.5A6 2 0 0 0 6 2.5" fill="none" stroke="${C.accent}" stroke-width="1.2"/></g>
-<g class="m" font-size="11" letter-spacing=".08em" fill="${C.text3}"><text x="24" y="124">01</text><text x="24" y="244">02</text><text x="24" y="364">03</text></g>
-${body}
-</g>`;
-  return { g, css };
+  return d;
 }
 
-// ---------- header ----------
+// The scene's water sparkles: a pixel lit sea-light, cream, sea-light for two frames each
+// (12 a second), then dark for the rest of 2 or 4 seconds.
+const SPARKLE_CSS = `.sp{opacity:0;animation:sp2 2s steps(1,end) infinite}.sp4{animation:sp4 4s steps(1,end) infinite}
+@keyframes sp2{0%{opacity:1;fill:${C.seaLight}}8.33%{fill:${C.cream}}16.67%{fill:${C.seaLight}}25%,100%{opacity:0}}
+@keyframes sp4{0%{opacity:1;fill:${C.seaLight}}4.17%{fill:${C.cream}}8.33%{fill:${C.seaLight}}12.5%,100%{opacity:0}}
+@media (prefers-reduced-motion:reduce){.sp{animation:none}}`;
+/** `count` sparkles on art pixels where `sea(x, y)` holds, inside [x0, x1) x [y0, y1). */
+function sparkles(count, seed, [x0, y0, x1, y1], sea, scale, top = 0) {
+  let s = seed;
+  const rand = () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 2 ** 32);
+  let g = '';
+  for (let made = 0; made < count; ) {
+    const x = Math.floor(x0 + rand() * (x1 - x0));
+    const y = Math.floor(y0 + rand() * (y1 - y0));
+    if (!sea(x, y)) continue;
+    made++;
+    const slow = rand() < 0.5;
+    const off = Math.floor(rand() * (slow ? 48 : 24));
+    g += `<rect class="sp${slow ? ' sp4' : ''}" x="${n(x * scale)}" y="${n(top + y * scale)}" width="${scale}" height="${scale}" style="animation-delay:-${n(off / 12)}s"/>`;
+  }
+  return g;
+}
+const inside = (x, y, [x0, y0, x1, y1]) => x >= x0 && x < x1 && y >= y0 && y < y1;
+
+// ---------- header: the hero, dissolving into the paper and its statement ----------
 {
   const W = 1280;
-  const H = 640;
-  const flow = agentFlow(800, 110);
-  const body = `
-<rect x=".5" y=".5" width="${W - 1}" height="${H - 1}" rx="24" fill="${C.bg}" stroke="${C.line}"/>
-<text class="s" x="1250" y="640" font-size="560" font-weight="700" letter-spacing="-.08em" fill="none" stroke="#1C1C1C" text-anchor="end">01</text>
-<g transform="translate(56 44)">
-  <rect x=".5" y=".5" width="39" height="39" rx="10" fill="#1C1C1C" stroke="#2C2C2C"/>
-  <text class="s" x="11" y="27" font-size="19" font-weight="700" letter-spacing="-.04em" fill="${C.text}">R<tspan fill="${C.accent}">.</tspan></text>
-  <text class="s" x="56" y="26" font-size="17" font-weight="600" letter-spacing="-.02em" fill="${C.text}">Rubens Rojas</text>
-</g>
-<circle cx="${W - 292}" cy="63" r="3.5" fill="${C.accent}"/>
-<text class="m" x="${W - 56}" y="68" font-size="15" letter-spacing=".06em" fill="${C.text2}" text-anchor="end">Rio de Janeiro · UTC−3</text>
-<line x1="56" y1="112" x2="${W - 56}" y2="112" stroke="${C.line}"/>
+  const HERO = 720;
+  const H = 990;
+  const TOP = 56; // the scene, 4px an art pixel, starts here; the sky colour continues above
+  const PX = 4;
 
-<text class="m" x="56" y="178" font-size="19" letter-spacing=".08em" fill="${C.text2}"><tspan fill="${C.accent}">Senior</tspan> full-stack engineer</text>
-<text class="s" x="50" y="296" font-size="136" font-weight="600" letter-spacing="-.075em" fill="${C.text}">Rubens</text>
-<text class="s" x="50" y="410" font-size="136" font-weight="600" letter-spacing="-.075em" fill="${C.text}">Rojas<tspan fill="${C.accent}">.</tspan></text>
-<text class="s" x="56" y="470" font-size="25" letter-spacing="-.02em" fill="${C.text}">I take products from idea to production.</text>
-<text class="s" x="56" y="504" font-size="25" letter-spacing="-.02em" fill="${C.text3}">Design, front-end, back-end, infra and the deploy.</text>
-<line x1="56" y1="540" x2="696" y2="540" stroke="${C.line2}"/>
-<g class="s" font-size="30" font-weight="600" letter-spacing="-.04em" fill="${C.text}">
-  <text x="56" y="584">6+</text><text x="256" y="584">5</text><text x="476" y="584">Idea → Prod</text>
-</g>
-<g class="m" font-size="14" letter-spacing=".05em" fill="${C.text3}">
-  <text x="56" y="610">Years shipping</text><text x="256" y="610">US startups, remote</text><text x="476" y="610">End-to-end ownership</text>
-</g>
+  // Open water in the hero scene: left of the quay, clear of the sailboat and the buoy, and
+  // the strip above the quay, clear of the mast.
+  const sea = (x, y) =>
+    y < 104
+      ? !inside(x, y, [190, 0, 212, 104]) && !inside(x, y, [214, 0, 228, 104]) && !inside(x, y, [275, 0, 297, 104])
+      : x < 134 - Math.max(0, y - 128) * 0.62 && !inside(x, y, [56, 94, 94, 126]) && !inside(x, y, [113, 104, 127, 118]);
 
-<rect x="760" y="100" width="464" height="512" rx="22" fill="${C.card}"/>
-${flow.g}
-<text class="m" x="788" y="566" font-size="14" letter-spacing=".05em" fill="#FFFFFFCC">Idea → Execution → Production</text>
-<text class="s" x="788" y="598" font-size="24" font-weight="500" letter-spacing="-.03em" fill="#FFF">One engineer, the whole stack.</text>
-`;
-  write('header.svg', svg({ w: W, h: H, body, css: flow.css, title: 'Rubens Rojas — Senior Full-Stack Engineer. I take products from idea to production.' }));
+  // Chat cards, bottom centre on the speaker (the portfolio's anchors in the 320x180 scene).
+  // They are there from the first frame, for wherever the picture is shown without its motion;
+  // every 12 seconds they leave and the two lines are said again.
+  const speech = (cls, ax, ay, who, line) => {
+    const w = Math.ceil(Math.max(tw('b', 600, 17, who), tw('b', 500, 21, line))) + 34;
+    const h = 72;
+    const x = Math.round(ax - w / 2);
+    const y = ay - h;
+    return `<g class="bub ${cls}"><path d="M${x + 20} ${y}H${x + w - 20}a20 20 0 0 1 20 20V${y + h - 20}a20 20 0 0 1-20 20H${x + 7}a7 7 0 0 1-7-7V${y + 20}a20 20 0 0 1 20-20z" fill="#fff" fill-opacity=".88" stroke="#fff" stroke-opacity=".6" filter="url(#bs)"/>${t('b', x + 17, y + 28, 17, who, { w: 600, fill: C.chat, op: 0.6 })}${t('b', x + 17, y + 53, 21, line, { w: 500, fill: C.chat })}</g>`;
+  };
+
+  // Top bar: monogram and name; the glass location pill and the site's button on the right.
+  const site = 'rubensrojas.com';
+  const siteW = Math.ceil(tw('b', 600, 19, site, -0.005)) + 18 + 10 + 16 + 18;
+  const siteX = W - 64 - siteW;
+  const place = 'Rio de Janeiro · UTC−3';
+  const placeW = Math.ceil(tw('b', 450, 19, place, 0.01)) + 32;
+  const placeX = siteX - 12 - placeW;
+
+  // The statement's facts, centred as a row.
+  const facts = [
+    { value: ['6+'], label: 'Years shipping' },
+    { value: ['5'], label: 'US startups, remote' },
+    { value: ['Idea', 'Prod'], label: 'End-to-end ownership' },
+  ].map(f => {
+    const parts = f.value.map(v => tw('d', 400, 54, v, -0.035));
+    const valueW = parts.reduce((a, b) => a + b, 0) + (parts.length - 1) * (30 + 24);
+    return { ...f, parts, valueW, w: Math.max(valueW, tw('b', 500, 18, f.label)) };
+  });
+  const GAP = 104;
+  let fx = (W - facts.reduce((a, f) => a + f.w, 0) - GAP * (facts.length - 1)) / 2;
+  const factsSvg = facts
+    .map(f => {
+      const mid = fx + f.w / 2;
+      let x = mid - f.valueW / 2;
+      let g = '';
+      f.value.forEach((v, i) => {
+        if (i) {
+          g += arrow(x + 12, 884 - 19 - 15, 30, C.ink, 1.2);
+          x += 30 + 24;
+        }
+        g += t('d', x, 884, 54, v, { track: -0.035 });
+        x += f.parts[i];
+      });
+      g += t('b', mid, 922, 18, f.label, { w: 500, fill: C.secondary, anchor: 'middle' });
+      fx += f.w + GAP;
+      return g;
+    })
+    .join('');
+
+  const body = `<defs>
+<radialGradient id="scrim" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(333 216) scale(896 540)"><stop stop-color="#0e3056" stop-opacity=".34"/><stop offset=".55" stop-color="#0e3056" stop-opacity=".15"/><stop offset=".85" stop-color="#0e3056" stop-opacity="0"/></radialGradient>
+<linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".28"/><stop offset="1" stop-color="#fff" stop-opacity=".16"/></linearGradient>
+<filter id="ts" x="-5%" y="-20%" width="110%" height="140%"><feDropShadow dx="0" dy="1" stdDeviation="3" flood-color="#0c223a" flood-opacity=".26"/></filter>
+<filter id="bs" x="-10%" y="-20%" width="120%" height="150%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#000" flood-opacity=".1"/></filter>
+<filter id="ms" x="-50%" y="-50%" width="200%" height="220%"><feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#0a0828" flood-opacity=".3"/></filter>
+</defs>
+${card(
+  'c',
+  W,
+  H,
+  28,
+  `<rect width="${W}" height="${HERO}" fill="${C.sky}"/>
+<image class="px" href="${art('hero-narrow.png')}" x="0" y="${TOP}" width="${W}" height="${180 * PX}"/>
+<rect width="${W}" height="${HERO}" fill="url(#scrim)"/>
+${sparkles(24, 7, [2, 90, 134, 176], sea, PX, TOP)}${sparkles(8, 3, [140, 90, 318, 104], sea, PX, TOP)}
+<path d="${dissolve(4, 16, HERO)}M0 ${HERO}h${W}v${H - HERO}h${-W}z" fill="${C.paper}"/>
+
+<rect x="64" y="44" width="44" height="44" rx="13" fill="#fff" filter="url(#ms)"/>
+${t('d', 86, 75, 26, 'R.', { w: 600, track: -0.03, anchor: 'middle' })}
+<g filter="url(#ts)">
+${t('b', 122, 75, 25, 'Rubens Rojas', { w: 600, fill: '#fff', track: -0.01 })}
+${t('b', 64, 152, 22, 'Senior full-stack engineer', { w: 500, fill: '#fff', op: 0.94, track: 0.01 })}
+${t('d', 61, 222, 66, 'I take products from', { fill: '#fff', track: -0.035 })}
+${t('d', 61, 292, 66, 'idea to production.', { fill: '#fff', track: -0.035 })}
+${t('b', 64, 334, 21, 'Design, front-end, back-end, infrastructure, and', { w: 450, fill: '#fff', op: 0.94, track: 0.01 })}
+${t('b', 64, 364, 21, 'the deploy that puts it in people’s hands.', { w: 450, fill: '#fff', op: 0.94, track: 0.01 })}
+</g>
+<rect x="${placeX}" y="44" width="${placeW}" height="44" rx="10" fill="url(#glass)"/>
+<path d="M${placeX + 10} 44.5h${placeW - 20}" stroke="#fff" stroke-opacity=".3"/><path d="M${placeX + 10} 87.5h${placeW - 20}" stroke="#000" stroke-opacity=".1"/>
+${t('b', placeX + 16, 72.5, 19, place, { w: 450, fill: C.mist, track: 0.01 })}
+<rect x="${siteX}" y="44" width="${siteW}" height="44" rx="13" fill="#fff" filter="url(#ms)"/>
+${t('b', siteX + 18, 72.5, 19, site, { w: 600, track: -0.005 })}
+${icon('out', siteX + siteW - 18 - 16, 58, 16, C.secondary)}
+
+${speech('b1', 646, TOP + 412, 'You', 'Hey, I got an idea!')}
+${speech('b2', 966, TOP + 444, 'Rubens', 'Let’s ship it.')}
+
+${t('d', W / 2, 806, 48, 'One engineer, the whole stack.', { track: -0.035, anchor: 'middle' })}
+${factsSvg}`
+)}`;
+  const css = `${SPARKLE_CSS}
+.bub{transform-box:fill-box;transform-origin:50% 100%;animation:12s infinite}.b1{animation-name:b1}.b2{animation-name:b2}
+@keyframes b1{0%,86%{opacity:1;transform:none}89%,91%{opacity:0;transform:translateY(10px) scale(.96);animation-timing-function:cubic-bezier(.22,1,.36,1)}95.6%,100%{opacity:1;transform:none}}
+@keyframes b2{0%,86%{opacity:1;transform:none}89%,95.4%{opacity:0;transform:translateY(10px) scale(.96);animation-timing-function:cubic-bezier(.22,1,.36,1)}100%{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.bub{animation:none}}`;
+  write('header.svg', svg({ w: W, h: H, body, css, title: 'Rubens Rojas — Senior Full-Stack Engineer. I take products from idea to production.' }));
 }
 
-// ---------- section labels (dark + light variants) ----------
-const sections = [
-  ['01', 'About'],
-  ['02', 'Toolkit'],
-  ['03', 'Contact'],
-];
-for (const [n, name] of sections) {
-  for (const theme of ['dark', 'light']) {
-    const fg = theme === 'dark' ? C.text : C.lightText;
-    const rule = theme === 'dark' ? '#30363D' : '#D0D7DE';
-    const W = 880;
-    const body = `
-<text class="m" x="0" y="31" font-size="15" fill="${C.accent}">${n}</text>
-<line x1="34" y1="26.5" x2="66" y2="26.5" stroke="${C.text3}"/>
-<text class="s" x="80" y="34" font-size="26" font-weight="600" letter-spacing="-.04em" fill="${fg}">${name}<tspan fill="${C.accent}">.</tspan></text>
-<line x1="${80 + name.length * 15 + 40}" y1="26.5" x2="${W}" y2="26.5" stroke="${rule}"/>`;
-    write(`section-${name.toLowerCase()}-${theme}.svg`, svg({ w: W, h: 48, body, title: `${n} — ${name}` }));
+// ---------- section labels (light + dark variants): a stamp and the section's name ----------
+{
+  // The stamps are pixel pictures; Contact's is cut from the hero: the visitor and the easel.
+  const stamp = {
+    About: `<image class="px" href="${art('stamp-sailboat.png')}" y="4" width="48" height="48"/>`,
+    Toolkit: `<image class="px" href="${art('stamp-lighthouse.png')}" y="4" width="48" height="48"/>`,
+    Contact: `<svg y="4" width="48" height="48" viewBox="145 91 57 57"><image class="px" href="${art('hero-narrow.png')}" width="320" height="180"/></svg>`,
+  };
+  for (const name of Object.keys(stamp)) {
+    for (const theme of ['light', 'dark']) {
+      const on = theme === 'dark' ? C.onDark : C.onLight;
+      const W = 880;
+      const end = 66 + tw('d', 400, 32, name, -0.035);
+      const body = `<clipPath id="s"><rect y="4" width="48" height="48" rx="12"/></clipPath>
+<g clip-path="url(#s)">${stamp[name]}</g>
+${t('d', 66, 39, 32, name, { fill: on.text, track: -0.035 })}
+<line x1="${n(end + 20)}" y1="28.5" x2="${W}" y2="28.5" stroke="${on.rule}"/>`;
+      write(`section-${name.toLowerCase()}-${theme}.svg`, svg({ w: W, h: 56, body, title: name }));
+    }
   }
 }
 
-// ---------- toolkit ----------
+// ---------- toolkit: the portfolio's section, as a sheet of paper ----------
 {
   const groups = [
-    ['01', 'Front-end', 'The product people touch', [['JavaScript', 6], ['React', 6], ['TypeScript', 6], ['Tailwind CSS', 5], ['Vue', 4], ['Next.js', 3], ['Nuxt.js', 2], ['React Native', 1]]],
-    ['02', 'Back-end & infra', 'The systems behind it', [['Node.js', 5], ['PostgreSQL', 5], ['Docker', 4], ['Python', 2], ['GCP', 2], ['AWS', 1], ['Laravel', 1], ['PHP', 1], ['Firebase', 1]]],
-    ['03', 'Other', 'Product, design and workflow', [['Git', 6], ['Figma', 2], ['AI-Powered Product Dev', 2]]],
+    ['Front-end', 'The product people touch', [['JavaScript', 6], ['React', 6], ['TypeScript', 6], ['Tailwind CSS', 5], ['Vue', 4], ['Next.js', 3], ['Nuxt.js', 2], ['React Native', 1]]],
+    ['Back-end & infra', 'The systems behind it', [['Node.js', 5], ['PostgreSQL', 5], ['Docker', 4], ['Python', 2], ['GCP', 2], ['AWS', 1], ['Laravel', 1], ['PHP', 1], ['Firebase', 1]]],
+    ['Other', 'Product, design and workflow', [['Git', 6], ['Figma', 2], ['AI-Powered Product Development', 2]]],
   ];
   const W = 1280;
-  const rowH = 34;
-  let y = 196;
+  const PAD = 64;
+  const PILLS = 448; // where the pills start
+  const PILL = 52;
+
+  let y = 216;
   let rows = '';
-  for (const [n, title, sub, tools] of groups) {
-    const half = Math.ceil(tools.length / 2);
-    const h = Math.max(half * rowH, 56) + 28;
-    rows += `<line x1="56" y1="${y}" x2="${W - 56}" y2="${y}" stroke="${C.line}"/>`;
-    rows += `<text class="m" x="56" y="${y + 34}" font-size="15" letter-spacing=".06em" fill="${C.text3}">${n}</text>`;
-    rows += `<text class="s" x="120" y="${y + 40}" font-size="26" font-weight="600" letter-spacing="-.03em" fill="${C.text}">${esc(title)}</text>`;
-    rows += `<text class="s" x="120" y="${y + 68}" font-size="17" fill="${C.text3}">${esc(sub)}</text>`;
-    tools.forEach(([name, yrs], i) => {
-      const col = i < half ? 0 : 1;
-      const x = 440 + col * 420;
-      const ty = y + 38 + (i % half) * rowH;
-      rows += `<text class="s" x="${x}" y="${ty}" font-size="20" fill="${C.text}">${esc(name)}</text>`;
-      rows += `<text class="m" x="${x + 370}" y="${ty}" font-size="16" letter-spacing=".04em" fill="${C.text2}" text-anchor="end">${yrs} ${yrs === 1 ? 'yr' : 'yrs'}</text>`;
-    });
-    y += h;
-  }
-  const H = y + 96;
-  const body = `
-<rect x=".5" y=".5" width="${W - 1}" height="${H - 1}" rx="24" fill="${C.bg}" stroke="${C.line}"/>
-<text class="m" x="56" y="74" font-size="15" letter-spacing=".08em" fill="${C.text3}">Tools / practice · years of hands-on use</text>
-<text class="s" x="52" y="150" font-size="68" font-weight="600" letter-spacing="-.07em" fill="${C.text}">Design. Build. Ship<tspan fill="${C.accent}">.</tspan></text>
+  groups.forEach(([title, sub, tools], i) => {
+    if (i) rows += `<line x1="${PAD}" y1="${y}" x2="${W - PAD}" y2="${y}" stroke="${C.ink}" stroke-opacity=".1"/>`;
+    const top = y + (i ? 44 : 0);
+    rows += t('d', PAD, top + 34, 36, title, { track: -0.035 });
+    rows += t('b', PAD, top + 70, 20, sub, { w: 450, fill: C.secondary });
+    let x = PILLS;
+    let py = top;
+    for (const [name, yrs] of tools) {
+      const years = `${yrs} ${yrs === 1 ? 'yr' : 'yrs'}`;
+      const nameW = tw('b', 500, 20, name);
+      const w = Math.ceil(18 + nameW + 10 + tw('m', 400, 16, years) + 18);
+      if (x + w > W - PAD) {
+        x = PILLS;
+        py += PILL + 10;
+      }
+      rows += `<rect x="${x + 0.5}" y="${py + 0.5}" width="${w - 1}" height="${PILL - 1}" rx="${PILL / 2 - 0.5}" fill="#fff" stroke="${C.ink}" stroke-opacity=".08"/>`;
+      rows += t('b', x + 18, py + 33, 20, name, { w: 500 });
+      rows += t('m', x + 18 + nameW + 10, py + 32, 16, years, { fill: C.secondary });
+      x += w + 10;
+    }
+    y = Math.max(py + PILL, top + 82) + 44;
+  });
+  const H = y + 154;
+  const quote = [
+    ['Different stacks, same job: ', C.ink],
+    ['get the product into people’s hands.', C.secondary],
+  ];
+  const body = card(
+    'c',
+    W,
+    H,
+    28,
+    `<rect width="${W}" height="${H}" fill="${C.paper}"/>
+${t('d', PAD - 3, 144, 76, [['Design. Build. ', C.ink], ['Ship.', C.secondary]], { track: -0.035 })}
+${t('b', 772, 82, 21, 'The whole path from Figma to production—', { w: 450, fill: C.secondary })}
+${t('b', 772, 113, 21, 'front-end, back-end, and infrastructure.', { w: 450, fill: C.secondary })}
+${t('b', 772, 144, 21, 'Years of hands-on use per tool.', { w: 450, fill: C.secondary })}
 ${rows}
-<line x1="56" y1="${y}" x2="${W - 56}" y2="${y}" stroke="${C.line}"/>
-<rect x="120" y="${y + 47}" width="26" height="2" fill="${C.accent}"/>
-<text class="s" x="162" y="${y + 55}" font-size="20" fill="${C.text2}">Different stacks, same job: <tspan fill="${C.text}">get the product into people’s hands.</tspan></text>`;
+<line x1="${PAD}" y1="${y}" x2="${W - PAD}" y2="${y}" stroke="${C.ink}" stroke-opacity=".1"/>
+${t('d', W / 2, y + 88, 36, quote, { track: -0.035, anchor: 'middle' })}`
+  );
   write('toolkit.svg', svg({ w: W, h: H, body, title: 'Toolkit — front-end, back-end & infra, product and design, with years of hands-on use per tool.' }));
 }
 
 // ---------- contact buttons ----------
 {
-  const pill = (name, label, { primary = false, icon = 'out', w }) => {
-    const H = 64;
-    const fill = primary ? C.accent : C.bg;
-    const fg = primary ? C.bg : C.text;
-    const iconSvg =
-      icon === 'mail'
-        ? `<g transform="translate(26 22)" fill="none" stroke="${fg}" stroke-width="1.8"><rect x="1" y="1" width="18" height="14" rx="2.5"/><path d="M1.5 2.5l8.5 6.5 8.5-6.5"/></g>`
-        : `<path d="M${w - 40} 38L${w - 28} 26M${w - 38} 26h10v10" fill="none" stroke="${fg}" stroke-width="1.8"/>`;
-    const tx = icon === 'mail' ? 60 : 28;
-    const body = `<rect x=".5" y=".5" width="${w - 1}" height="${H - 1}" rx="32" fill="${fill}" stroke="${primary ? C.accent : C.line2}"/>${iconSvg}<text class="s" x="${tx}" y="40" font-size="20" font-weight="600" letter-spacing="-.02em" fill="${fg}">${esc(label)}</text>`;
+  const H = 64;
+  const button = (name, label, { lead, primary = false }) => {
+    const fg = primary ? '#fff' : C.ink;
+    const labelW = tw('b', 600, 20, label, -0.005);
+    const x = 26 + (lead ? 22 + 12 : 0);
+    const w = Math.ceil(x + labelW + (primary ? 0 : 12 + 18) + 26);
+    const body = `<rect x=".5" y=".5" width="${w - 1}" height="${H - 1}" rx="18.5" fill="${primary ? C.sky : '#fff'}" stroke="${primary ? C.sky : C.ink}"${primary ? '' : ' stroke-opacity=".14"'}/>
+${lead ? icon(lead, 26, 21, 22, fg) : ''}${t('b', x, 39, 20, label, { w: 600, fill: fg, track: -0.005 })}${primary ? '' : icon('out', w - 26 - 18, 23, 18, C.secondary)}`;
     write(`btn-${name}.svg`, svg({ w, h: H, body, title: label }));
   };
-  pill('email', 'rubensrojascompany@gmail.com', { primary: true, icon: 'mail', w: 400 });
-  pill('portfolio', 'rubensrojas.com', { w: 252 });
-  pill('linkedin', 'LinkedIn', { w: 170 });
+  button('email', 'rubensrojascompany@gmail.com', { lead: 'mail', primary: true });
+  button('portfolio', 'rubensrojas.com', {});
+  button('linkedin', 'LinkedIn', { lead: 'linkedin' });
+}
+
+// ---------- footer: the portfolio's last picture, Rubens sailing on ----------
+{
+  const W = 1280;
+  const H = 224; // the 400x70 scene, 3.2px an art pixel
+  const sea = (x, y) => !inside(x, y, [148, 0, 236, 62]);
+  const body = card('c', W, H, 28, `<image class="px" href="${art('footer.png')}" width="${W}" height="${H}"/>${sparkles(26, 11, [2, 43, 398, 69], sea, 3.2)}`);
+  write('footer.svg', svg({ w: W, h: H, body, css: SPARKLE_CSS, title: 'Pixel art: Rubens, in his yellow cap, sails a small red sailboat across a calm sea and waves.' }));
 }
